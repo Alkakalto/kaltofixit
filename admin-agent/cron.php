@@ -326,7 +326,7 @@ while (ob_get_level() > 0) {
 }
 ignore_user_abort(true);
 $failed = false;
-if ($discoveryOnly) {
+if ($discoveryOnly || ($_GET['mode'] ?? null) === 'search') {
     try {
         discoverOsmLeads($pdo);
         logStep('Sökningen är klar.');

@@ -411,12 +411,15 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0;background:#111b
     <section id="overview" data-section aria-labelledby="overview-heading">
         <div class="heading">
             <h2 id="overview-heading">Översikt &amp; leads</h2>
-            <button type="button" id="run-engine" data-csrf="<?= h($csrf) ?>">Kör säljmotorn nu</button>
+            <div class="action">
+                <button type="button" class="secondary" data-run="search" data-csrf="<?= h($csrf) ?>">Kör företagssökning</button>
+                <button type="button" data-run="engine" data-csrf="<?= h($csrf) ?>">Kör säljmotorn nu</button>
+            </div>
         </div>
         <div id="run-result" class="notice" hidden>
             <p id="run-status" role="status"></p>
             <pre id="run-log" tabindex="0" aria-label="Körningslogg"></pre>
-            <a href="index.php#overview">Ladda om översikten</a>
+            <a id="reload-overview" href="index.php#overview">Ladda om översikten</a>
         </div>
         <dl class="metrics">
             <?php foreach (['new' => 'Nya', 'email_1_sent' => 'Skickade', 'followup_sent' => 'Uppföljda', 'replied' => 'Svarade'] as $status => $label): ?>
@@ -572,18 +575,19 @@ function showSection() {
 window.addEventListener('hashchange', showSection);
 showSection();
 
-const run = document.querySelector('#run-engine');
-run?.addEventListener('click', async () => {
+const runButtons = [...document.querySelectorAll('[data-run]')];
+async function runTask(button) {
     const output = document.querySelector('#run-log');
     const status = document.querySelector('#run-status');
     document.querySelector('#run-result').hidden = false;
-    run.disabled = true;
+    for (const control of runButtons) control.disabled = true;
     output.textContent = '';
-    status.textContent = 'Säljmotorn körs …';
+    const searchOnly = button.dataset.run === 'search';
+    status.textContent = searchOnly ? 'Företagssökningen körs …' : 'Säljmotorn körs …';
     try {
-        const response = await fetch('./cron.php', {
+        const response = await fetch(searchOnly ? './cron.php?mode=search' : './cron.php', {
             method: 'POST',
-            headers: { 'X-CSRF-Token': run.dataset.csrf },
+            headers: { 'X-CSRF-Token': button.dataset.csrf },
             cache: 'no-store'
         });
         if (response.body) {
@@ -599,13 +603,19 @@ run?.addEventListener('click', async () => {
         } else {
             output.textContent = await response.text();
         }
-        status.textContent = response.ok && output.textContent.includes('Körningen är klar.')
-            ? 'Körningen är klar.' : 'Körningen slutfördes med en avvikelse. Se loggen.';
+        const finished = searchOnly ? 'Sökningen är klar.' : 'Körningen är klar.';
+        status.textContent = response.ok && output.textContent.includes(finished)
+            ? finished : 'Körningen slutfördes med en avvikelse. Se loggen.';
     } catch {
-        status.textContent = 'Anslutningen till säljmotorn bröts.';
+        status.textContent = 'Anslutningen bröts.';
     } finally {
-        run.disabled = false;
+        for (const control of runButtons) control.disabled = false;
     }
+}
+for (const button of runButtons) button.addEventListener('click', () => runTask(button));
+document.querySelector('#reload-overview')?.addEventListener('click', event => {
+    event.preventDefault();
+    window.location.reload();
 });
 </script>
 </body>

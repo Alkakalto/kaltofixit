@@ -39,7 +39,8 @@ function secretMatches(string $secret, mixed $candidate): bool
 
 $cronRequest = $cronRequest ?? false;
 $discoveryOnly = $cronRequest && ($_GET['mode'] ?? null) === 'discovery';
-$scheduled = $cronRequest && !$discoveryOnly && secretMatches(CRON_SECRET, $_GET['key'] ?? null);
+$scheduled = $cronRequest && !$discoveryOnly && ($_GET['mode'] ?? null) !== 'search'
+    && secretMatches(CRON_SECRET, $_GET['key'] ?? null);
 if (($discoveryOnly && empty($_SERVER['HTTP_X_KALTOFIXIT_SCHEDULER']))
     || ($cronRequest && !$discoveryOnly && !$scheduled && empty($_COOKIE['KALTOFIXITADMIN']))) {
     http_response_code(403);

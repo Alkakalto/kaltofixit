@@ -84,11 +84,16 @@ function osmQuery(string $industry, string $city): string
         'bygg' => ['office', ['construction_company']],
     ];
     $municipality = preg_replace('/\s+kommun$/iu', '', trim($city));
-    $municipalities = ['uppsala' => 305455, 'knivsta' => 397128, 'sigtuna' => 397127];
-    $id = $municipalities[strtolower($municipality)] ?? null;
-    $area = $id !== null ? '(area:' . (3600000000 + $id) . ')' : '(area.local)';
+    $municipalityKey = strtolower($municipality);
+    $municipalities = ['knivsta' => 397128, 'sigtuna' => 397127];
+    $id = $municipalities[$municipalityKey] ?? null;
+    $area = '(area.local)';
     $prefix = '';
-    if ($id === null) {
+    if ($municipalityKey === 'uppsala') {
+        $area = '(59.77,17.50,59.94,17.81)';
+    } elseif ($id !== null) {
+        $area = '(area:' . (3600000000 + $id) . ')';
+    } else {
         $areaName = osmQuote('^' . preg_quote($municipality, '/') . '( kommun)?$');
         $prefix = 'area["ISO3166-1"="SE"][admin_level=2]->.se;'
             . 'rel(area.se)["boundary"="administrative"]["admin_level"~"^(7|8)$"]["name"~' . $areaName . ',i];map_to_area->.local;';
@@ -99,6 +104,9 @@ function osmQuery(string $industry, string $city): string
         [$tag, $values] = $categories[$job];
         foreach ($values as $value) {
             $filters .= 'nwr[' . osmQuote($tag) . '=' . osmQuote($value) . ']["name"]' . $area . ';';
+        }
+        if ($job === 'vvs' && $municipalityKey === 'uppsala') {
+            $filters .= 'nwr["name"~"VVS|rörservice|rörteknik|rörinstallation|rörmontage|rörmokar",i]' . $area . ';';
         }
     } else {
         $filters = 'nwr["name"~' . osmQuote(preg_quote($industry, '/')) . ',i][~"^(craft|office|shop|amenity)$"~"."]' . $area . ';';
@@ -140,28 +148,39 @@ function discoverOsmLeads(PDO $pdo): void
     }
 
     $job = $pdo->query("SELECT j.* FROM search_jobs j
-        LEFT JOIN settings s ON s.setting_key = CONCAT('osm:attempt:', j.id)
-        WHERE j.is_active = 1 AND (s.setting_key IS NULL OR CAST(s.setting_value AS UNSIGNED) < UNIX_TIMESTAMP() - 86400)
-        ORDER BY s.setting_value ASC, j.id ASC LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        LEFT JOIN settings s ON s.setting_key = CONCAT('osm:retry:', j.id)
+        WHERE j.is_active = 1 AND (j.last_run IS NULL OR j.last_run <= NOW() - INTERVAL 1 DAY)
+        AND (s.setting_key IS NULL OR CAST(s.setting_value AS UNSIGNED) <= UNIX_TIMESTAMP())
+        ORDER BY j.last_run ASC, j.id ASC LIMIT 1")->fetch(PDO::FETCH_ASSOC);
     if (!$job) {
-        logStep('Ingen OpenStreetMap-sökning förfaller nu.');
+        logStep('Inget aktivt sökuppdrag är redo. Ett lyckat uppdrag väntar ett dygn och ett misslyckat försök väntar två minuter.');
         return;
     }
 
     $id = (int) $job['id'];
-    setSetting($pdo, "osm:attempt:$id", (string) time());
+    $retryKey = "osm:retry:$id";
+    setSetting($pdo, $retryKey, (string) (time() + 120));
     logStep("Söker i OpenStreetMap för uppdrag #$id.");
-    $request = [
-        CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => http_build_query(['data' => osmQuery($job['industry'], $job['city'])]),
-        CURLOPT_HTTPHEADER => ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'],
+    $query = http_build_query(['data' => osmQuery($job['industry'], $job['city'])], '', '&', PHP_QUERY_RFC3986);
+    $headers = ['Accept: application/json'];
+    $options = [
+        CURLOPT_HTTPHEADER => $headers,
         CURLOPT_USERAGENT => 'KaltoFixIT Admin/1.1 (+https://kaltofixit.se/)',
     ];
+    $providers = [
+        ['Dresel', 'https://ovp.dresel.systems/api/interpreter?' . $query, $options],
+        ['Private.coffee', 'https://overpass.private.coffee/api/interpreter', [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => $query,
+            CURLOPT_HTTPHEADER => [...$headers, 'Content-Type: application/x-www-form-urlencoded'],
+        ] + $options],
+    ];
     $elements = null;
-    foreach (['https://overpass.private.coffee/api/interpreter', 'https://ovp.dresel.systems/api/interpreter'] as $provider) {
+    foreach ($providers as [$name, $url, $request]) {
         try {
-            [$status, $body] = curlRequest($provider, $request, 13, 768 * 1024);
+            [$status, $body] = curlRequest($url, $request, 13, 768 * 1024);
         } catch (RuntimeException $error) {
+            logStep("$name: " . $error->getMessage());
             continue;
         }
         $result = json_decode($body, true);
@@ -169,10 +188,10 @@ function discoverOsmLeads(PDO $pdo): void
             $elements = $result['elements'];
             break;
         }
+        logStep("$name returnerade ingen användbar sökrespons (HTTP $status).");
     }
     if ($elements === null) {
-        setSetting($pdo, "osm:attempt:$id", (string) (time() - 23 * 3600));
-        throw new RuntimeException('OpenStreetMap-tjänsterna är tillfälligt otillgängliga. Sökningen försöker igen automatiskt.');
+        throw new RuntimeException('OpenStreetMap-tjänsterna svarade inte med träffdata. Ett nytt försök kan göras efter två minuter.');
     }
 
     $existing = $pdo->prepare('SELECT id FROM leads WHERE company_name = ? AND city = ?');
@@ -208,5 +227,6 @@ function discoverOsmLeads(PDO $pdo): void
         $pdo->commit();
     }
     $pdo->prepare('UPDATE search_jobs SET last_run = NOW() WHERE id = ?')->execute([$id]);
+    $pdo->prepare('DELETE FROM settings WHERE setting_key = ?')->execute([$retryKey]);
     logStep("$saved nya leads sparade från OpenStreetMap.");
 }
