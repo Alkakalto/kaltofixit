@@ -280,7 +280,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 if ($authenticated) {
     $stats = $pdo->query('SELECT status, COUNT(*) FROM leads GROUP BY status')->fetchAll(PDO::FETCH_KEY_PAIR);
-    $leads = $pdo->query("SELECT l.*, c.setting_value AS consent, b.setting_value AS blocked,
+    $leads = $pdo->query("SELECT l.*, c.setting_value AS consent, b.setting_value AS blocked, osm.setting_value AS osm_source,
         m1.setting_value AS first_pending, m2.setting_value AS followup_pending
         FROM leads l
         LEFT JOIN settings c ON c.setting_key = CONCAT('consent:', l.id)
@@ -288,6 +288,7 @@ if ($authenticated) {
             REPLACE(REPLACE(TO_BASE64(UNHEX(SHA2(LOWER(l.email), 256))), '+', '-'), '/', '_')))
         LEFT JOIN settings m1 ON m1.setting_key = CONCAT('mail:1:', l.id)
         LEFT JOIN settings m2 ON m2.setting_key = CONCAT('mail:2:', l.id)
+        LEFT JOIN settings osm ON osm.setting_key = CONCAT('osm:lead:', l.id)
         ORDER BY l.created_at DESC, l.id DESC LIMIT 100")->fetchAll(PDO::FETCH_ASSOC);
     $jobs = $pdo->query('SELECT * FROM search_jobs ORDER BY id DESC')->fetchAll(PDO::FETCH_ASSOC);
     $settings = $pdo->query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN
@@ -438,6 +439,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0;background:#111b
                         <?php if ($lead['website'] && validWebsite($lead['website'])): ?>
                             · <a href="<?= h($lead['website']) ?>" target="_blank" rel="noopener noreferrer">Webbplats</a>
                         <?php endif; ?></p>
+                        <?php if ($lead['osm_source']): ?><p class="muted">Källa: <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a> (ODbL)</p><?php endif; ?>
                         <form class="action" method="post" action="index.php#overview">
                             <?= $token ?><input type="hidden" name="id" value="<?= h($lead['id']) ?>"><input type="hidden" name="action" value="status">
                             <label>Ny status<select name="status"><option value="replied">Svarat</option><option value="ignored">Ignorerad</option><option value="new">Ny</option></select></label>
@@ -473,7 +475,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0;background:#111b
     <section id="jobs" data-section aria-labelledby="jobs-heading">
         <div class="panel">
             <h2 id="jobs-heading">Sökuppdrag</h2>
-            <?php if (!PLACES_STORAGE_LICENSED): ?><p class="muted">Places-importen är pausad.</p><?php endif; ?>
+            <p class="muted">Sökningen använder <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a> (ODbL). Ange ett svenskt kommunnamn i fältet Ort.</p>
+            <?php if (!PLACES_STORAGE_LICENSED): ?><p class="muted">Google Places-importen är pausad.</p><?php endif; ?>
             <form class="stack" method="post" action="index.php#jobs">
                 <?= $token ?>
                 <div class="grid">

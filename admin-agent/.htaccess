@@ -1,6 +1,6 @@
 Options -Indexes
 DirectoryIndex index.php
 
-<FilesMatch "^(?:\.|config(?:\.example)?\.php$|db\.php$|.*\.(?:sql|md|log)$)">
+<FilesMatch "^(?:\.|config(?:\.example)?\.php$|(?:db|discovery)\.php$|.*\.(?:sql|md|log)$)">
     Require all denied
 </FilesMatch>

@@ -12,3 +12,4 @@ const ADMIN_SETUP_SECRET = '';
 // Keep disabled until the documented prerequisites are verified.
 const SEND_EMAIL = false;
 const PLACES_STORAGE_LICENSED = false;
+const OSM_DISCOVERY_ENABLED = true;

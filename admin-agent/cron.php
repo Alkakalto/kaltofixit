@@ -4,8 +4,21 @@ declare(strict_types=1);
 $cronRequest = true;
 header('Content-Type: text/plain; charset=utf-8');
 require __DIR__ . '/db.php';
+require __DIR__ . '/discovery.php';
 
-if (!$scheduled) {
+if ($discoveryOnly) {
+    try {
+        $authorized = $_SERVER['REQUEST_METHOD'] === 'POST'
+            && validDiscoveryToken($_SERVER['HTTP_X_KALTOFIXIT_SCHEDULER'] ?? '');
+    } catch (RuntimeException $error) {
+        http_response_code(503);
+        exit('Schemaläggarens signatur kunde inte kontrolleras.');
+    }
+    if (!$authorized) {
+        http_response_code(403);
+        exit('Åtkomst nekad.');
+    }
+} elseif (!$scheduled) {
     if (!loggedIn(getSetting($pdo, 'admin_password_hash'))) {
         http_response_code(403);
         exit('Åtkomst nekad.');
@@ -313,12 +326,30 @@ while (ob_get_level() > 0) {
 }
 ignore_user_abort(true);
 $failed = false;
+if ($discoveryOnly) {
+    try {
+        discoverOsmLeads($pdo);
+        logStep('Sökningen är klar.');
+    } catch (Throwable $error) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        logStep(get_class($error) === RuntimeException::class ? $error->getMessage() : 'Internt sökfel.');
+        logStep('Sökningen avslutades med fel.');
+    } finally {
+        $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$lock]);
+    }
+    exit;
+}
 logStep('Säljmotorn startade.');
 try {
     if (!extension_loaded('curl')) {
         throw new RuntimeException('PHP-tillägget cURL saknas.');
     }
-    $steps = ['Sökning' => static fn() => importPlaces($pdo)];
+    $steps = ['OpenStreetMap' => static fn() => discoverOsmLeads($pdo)];
+    if (PLACES_STORAGE_LICENSED) {
+        $steps['Google Places'] = static fn() => importPlaces($pdo);
+    }
     $settings = $pdo->query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN
         ('openai_api_key', 'resend_api_key', 'from_email', 'reply_to_email', 'system_prompt')")->fetchAll(PDO::FETCH_KEY_PAIR);
     if (SEND_EMAIL && !empty($settings['openai_api_key']) && !empty($settings['resend_api_key'])
@@ -333,6 +364,9 @@ try {
         try {
             $step();
         } catch (RuntimeException $error) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             $failed = true;
             $message = get_class($error) === RuntimeException::class ? $error->getMessage() : 'Internt fel.';
             logStep("$label: $message");

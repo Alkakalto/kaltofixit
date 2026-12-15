@@ -38,13 +38,15 @@ function secretMatches(string $secret, mixed $candidate): bool
 }
 
 $cronRequest = $cronRequest ?? false;
-$scheduled = $cronRequest && secretMatches(CRON_SECRET, $_GET['key'] ?? null);
-if ($cronRequest && !$scheduled && empty($_COOKIE['KALTOFIXITADMIN'])) {
+$discoveryOnly = $cronRequest && ($_GET['mode'] ?? null) === 'discovery';
+$scheduled = $cronRequest && !$discoveryOnly && secretMatches(CRON_SECRET, $_GET['key'] ?? null);
+if (($discoveryOnly && empty($_SERVER['HTTP_X_KALTOFIXIT_SCHEDULER']))
+    || ($cronRequest && !$discoveryOnly && !$scheduled && empty($_COOKIE['KALTOFIXITADMIN']))) {
     http_response_code(403);
     exit('Åtkomst nekad.');
 }
 
-if (PHP_SAPI !== 'cli' && !$scheduled) {
+if (PHP_SAPI !== 'cli' && !$scheduled && !$discoveryOnly) {
     session_name('KALTOFIXITADMIN');
     session_start([
         'use_strict_mode' => 1,
