@@ -39,7 +39,7 @@ function secretMatches(string $secret, mixed $candidate): bool
 
 $cronRequest = $cronRequest ?? false;
 $discoveryOnly = $cronRequest && ($_GET['mode'] ?? null) === 'discovery';
-$scheduled = $cronRequest && !$discoveryOnly && ($_GET['mode'] ?? null) !== 'search'
+$scheduled = $cronRequest && !$discoveryOnly && !in_array($_GET['mode'] ?? null, ['search', 'batch'], true)
     && secretMatches(CRON_SECRET, $_GET['key'] ?? null);
 if (($discoveryOnly && empty($_SERVER['HTTP_X_KALTOFIXIT_SCHEDULER']))
     || ($cronRequest && !$discoveryOnly && !$scheduled && empty($_COOKIE['KALTOFIXITADMIN']))) {
@@ -47,7 +47,7 @@ if (($discoveryOnly && empty($_SERVER['HTTP_X_KALTOFIXIT_SCHEDULER']))
     exit('Åtkomst nekad.');
 }
 
-if (PHP_SAPI !== 'cli' && !$scheduled && !$discoveryOnly) {
+if (PHP_SAPI !== 'cli' && !$scheduled && !$discoveryOnly && empty($publicUnsubscribe)) {
     session_name('KALTOFIXITADMIN');
     session_start([
         'use_strict_mode' => 1,
@@ -102,4 +102,22 @@ function validWebsite(string $url): bool
 function mailSuppressionKey(string $email): string
 {
     return 'block:' . rtrim(strtr(base64_encode(hash('sha256', strtolower($email), true)), '+/', '-_'), '=');
+}
+
+function salesLockName(): string
+{
+    return 'kaltofixit:' . substr(hash('sha256', DB_NAME), 0, 40);
+}
+
+function mailSettings(PDO $pdo): array
+{
+    return $pdo->query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN
+        ('openai_api_key', 'google_places_key', 'resend_api_key', 'from_email', 'reply_to_email', 'sender_postal_address', 'system_prompt')")->fetchAll(PDO::FETCH_KEY_PAIR);
+}
+
+function sendingReady(array $settings): bool
+{
+    return SEND_EMAIL && !empty($settings['openai_api_key']) && !empty($settings['resend_api_key'])
+        && filter_var($settings['from_email'] ?? '', FILTER_VALIDATE_EMAIL)
+        && filter_var($settings['reply_to_email'] ?? '', FILTER_VALIDATE_EMAIL);
 }

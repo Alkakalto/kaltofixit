@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require __DIR__ . '/db.php';
+require __DIR__ . '/batches.php';
 
 const LEAD_LABELS = [
     'new' => 'Ny', 'no_email' => 'Saknar e-post', 'email_1_sent' => 'Första mejlet skickat',
@@ -104,6 +105,9 @@ function saveSettings(PDO $pdo): void
         'reply_to_email' => validEmailField('reply_to_email'),
         'system_prompt' => field('system_prompt', 8000),
     ];
+    if (isset($_POST['sender_postal_address'])) {
+        $values['sender_postal_address'] = field('sender_postal_address', 255, false);
+    }
     foreach (API_FIELDS as $key => $label) {
         $value = field($key, 512, false);
         if (isset($_POST['clear_' . $key])) {
@@ -199,6 +203,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         $section = 'overview';
+        $returnBatch = '';
         switch ($action) {
             case 'logout':
                 if (($_GET['logout'] ?? null) !== '1') {
@@ -243,6 +248,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             case 'status':
             case 'consent':
                 $alert = updateLead($pdo, $action);
+                $returnBatch = batchId($_POST['batch'] ?? null);
+                if ($returnBatch !== '') {
+                    $section = 'batch';
+                }
+                break;
+            case 'import_batch':
+            case 'import_and_send':
+                if ($action === 'import_and_send' && !batchSendingReady(mailSettings($pdo))) {
+                    throw new InvalidArgumentException('Batchutskick är pausade eller saknar avsändarkonfiguration.');
+                }
+                [$returnBatch, $added, $duplicates] = importLeadBatch($pdo, field('batch_title', 100), $_FILES['batch_csv'] ?? []);
+                $alert = "Importerade $added företag. $duplicates redan registrerade poster hoppades över.";
+                $section = 'batch';
+                if ($action === 'import_and_send') {
+                    $_SESSION['batch_start'] = $returnBatch;
+                }
                 break;
             case 'settings':
                 saveSettings($pdo);
@@ -268,7 +289,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException('Okänd åtgärd.');
         }
         $_SESSION['notice'] = $alert;
-        header('Location: index.php#' . $section, true, 303);
+        $query = $returnBatch === '' ? '' : '?batch=' . $returnBatch;
+        header('Location: index.php' . $query . '#' . $section, true, 303);
         exit;
     } catch (InvalidArgumentException $exception) {
         if ($pdo->inTransaction()) {
@@ -291,8 +313,18 @@ if ($authenticated) {
         LEFT JOIN settings osm ON osm.setting_key = CONCAT('osm:lead:', l.id)
         ORDER BY l.created_at DESC, l.id DESC LIMIT 100")->fetchAll(PDO::FETCH_ASSOC);
     $jobs = $pdo->query('SELECT * FROM search_jobs ORDER BY id DESC')->fetchAll(PDO::FETCH_ASSOC);
-    $settings = $pdo->query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN
-        ('openai_api_key', 'google_places_key', 'resend_api_key', 'from_email', 'reply_to_email', 'system_prompt')")->fetchAll(PDO::FETCH_KEY_PAIR);
+    $settings = mailSettings($pdo);
+    $batches = $pdo->query("SELECT SUBSTRING(setting_key, 7) AS id, setting_value AS metadata
+        FROM settings WHERE setting_key LIKE 'batch:%'
+        ORDER BY JSON_UNQUOTE(JSON_EXTRACT(setting_value, '$.created')) DESC, setting_key DESC LIMIT 50")->fetchAll(PDO::FETCH_ASSOC);
+    $batch = batchId($_GET['batch'] ?? null);
+    $batchInfo = $batch === '' ? null : json_decode(getSetting($pdo, "batch:$batch"), true);
+    $batchRows = is_array($batchInfo) ? batchRecords($pdo, $batch) : [];
+    $batchCanSend = batchSendingReady($settings);
+    $batchStartsSending = $batch !== '' && ($_SESSION['batch_start'] ?? '') === $batch;
+    if ($batchStartsSending) {
+        unset($_SESSION['batch_start']);
+    }
 }
 
 $nonce = base64_encode(random_bytes(18));
@@ -341,6 +373,7 @@ h3{font-size:1.12rem}
 .panel,.metric{background:var(--panel);border:1px solid var(--line);border-radius:.8rem;padding:clamp(.85rem,2vw,1.35rem)}
 .panel+.panel,.notice+.panel{margin-top:1rem}
 .panel>h2,.panel>h3,.panel>p,.heading{margin-bottom:.8rem}
+.panel code{overflow-wrap:anywhere}
 .auth{max-width:29rem;margin:clamp(1rem,9vh,7rem) auto 0}
 .auth h1{font-size:2rem;margin-bottom:1rem}
 .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.65rem;margin-bottom:1rem}
@@ -403,7 +436,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0;background:#111b
 <?php else: ?>
     <div class="hero"><h1>Säljagent</h1></div>
     <nav class="sections" aria-label="Säljagentens vyer">
-        <a href="#overview">Översikt &amp; leads</a><a href="#jobs">Sökuppdrag</a><a href="#manual">Manuell lead</a><a href="#settings">Inställningar</a>
+        <a href="#batch">Batchimport</a><a href="#overview">Översikt &amp; leads</a><a href="#jobs">Sökuppdrag</a><a href="#manual">Manuell lead</a><a href="#settings">Inställningar</a>
     </nav>
     <?php if ($error !== ''): ?><p class="notice error" role="alert"><?= h($error) ?></p><?php endif; ?>
     <?php if ($alert !== ''): ?><p class="notice" role="status"><?= h($alert) ?></p><?php endif; ?>
@@ -475,6 +508,89 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0;background:#111b
         </div>
     </section>
 
+    <section id="batch" data-section aria-labelledby="batch-heading">
+        <div class="panel">
+            <h2 id="batch-heading">Batchimport</h2>
+            <p class="muted">Ladda upp en UTF-8-fil med högst <?= BATCH_LIMIT ?> företag. Använd kolumnerna <code>företag;webbplats;epost;ort;bransch;samtycke</code>. Ort, bransch och samtycke är valfria.</p>
+            <p class="muted">Ange <code>JA: följt av underlag</code> bara för adresser som uttryckligen har tackat ja. Formuläret för utskick använder också tidigare registrerade samtycken.</p>
+            <form method="post" id="batch-upload" class="stack" action="index.php#batch" enctype="multipart/form-data">
+                <?= $token ?>
+                <div class="grid">
+                    <label>Batchnamn<input name="batch_title" maxlength="100" required></label>
+                    <label>CSV-fil<input name="batch_csv" type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values" required></label>
+                </div>
+                <div class="action">
+                    <button class="secondary" name="action" value="import_batch">Importera batch</button>
+                    <button name="action" value="import_and_send" <?= $batchCanSend ? '' : 'disabled' ?>>Importera, analysera och skicka</button>
+                </div>
+            </form>
+        </div>
+        <?php if ($batches): ?>
+        <div class="panel">
+            <h3>Sparade batcher</h3>
+            <ul class="list">
+            <?php foreach ($batches as $item): $metadata = json_decode($item['metadata'], true); ?>
+                <li class="item row">
+                    <a href="?batch=<?= h($item['id']) ?>#batch" <?= $batch === $item['id'] ? 'aria-current="page"' : '' ?>><?= h($metadata['title'] ?? 'Batch') ?></a>
+                    <small><?= h($metadata['count'] ?? 0) ?> företag · <?= h(substr($metadata['created'] ?? '', 0, 10)) ?></small>
+                </li>
+            <?php endforeach; ?>
+            </ul>
+        </div>
+        <?php endif; ?>
+        <?php if (is_array($batchInfo)): ?>
+        <div class="panel" id="selected-batch" data-batch="<?= h($batch) ?>" data-csrf="<?= h($csrf) ?>" <?= $batchStartsSending ? 'data-start-sending' : '' ?>>
+            <div class="heading">
+                <h3><?= h($batchInfo['title']) ?></h3>
+                <div class="action">
+                    <button class="secondary" type="button" data-batch-action="analyze">Analysera batch</button>
+                    <button type="button" data-batch-action="send" <?= $batchCanSend ? '' : 'disabled' ?>>Analysera och skicka batch</button>
+                </div>
+            </div>
+            <?php if (!$batchCanSend): ?><p class="muted">Batchutskick kräver aktiverade utskick, API-nycklar och en fullständig avsändare med postadress.</p><?php endif; ?>
+            <div id="batch-result" class="notice" hidden>
+                <p id="batch-status" role="status"></p>
+                <pre id="batch-log" tabindex="0" aria-label="Batchlogg"></pre>
+                <button class="secondary" type="button" id="refresh-batch">Uppdatera batchen</button>
+            </div>
+            <ul class="list">
+            <?php foreach ($batchRows as $lead): $audit = json_decode((string) $lead['audit'], true); ?>
+                <li class="item" data-lead-id="<?= h($lead['id']) ?>" data-ready="<?= $lead['status'] === 'new' && !$lead['last_contacted'] ? '1' : '0' ?>" data-audited="<?= is_array($audit) ? '1' : '0' ?>">
+                    <details>
+                        <summary><strong><?= h($lead['company_name']) ?></strong>
+                            <span class="pill"><?= h(LEAD_LABELS[$lead['status']] ?? 'Okänd') ?></span>
+                            <?php if ($lead['blocked']): ?><small>Avregistrerad</small>
+                            <?php elseif (!$lead['consent']): ?><small>Samtycke saknas</small><?php endif; ?>
+                            <?php if ($lead['problem']): ?><small>Åtgärd krävs</small><?php endif; ?>
+                        </summary>
+                        <div class="item-body stack">
+                            <p><?= h($lead['email']) ?> · <a href="<?= h($lead['website']) ?>" target="_blank" rel="noopener noreferrer">Webbplats</a></p>
+                            <?php if ($lead['problem']): ?><p class="notice error"><?= h($lead['problem']) ?></p><?php endif; ?>
+                            <?php if ($lead['pending']): ?><p class="muted">Utskicket väntar på bekräftelse från Resend.</p><?php endif; ?>
+                            <?php if ($audit): ?>
+                                <div><strong>Webbgranskning</strong><p><?= h($audit['analysis']) ?></p></div>
+                                <?php if ($audit['service']): ?>
+                                    <div><strong><?= h(BATCH_SERVICES[$audit['service']] ?? 'Mejlutkast') ?></strong>
+                                    <pre><?= h($audit['subject'] . "\n\n" . $audit['body']) ?></pre></div>
+                                <?php else: ?><p class="muted">Analysen behöver en manuell bedömning före utskick.</p><?php endif; ?>
+                            <?php endif; ?>
+                            <?php if ($lead['status'] === 'new' && !$lead['blocked'] && !$lead['consent']): ?>
+                            <form class="action" method="post" action="?batch=<?= h($batch) ?>#batch">
+                                <?= $token ?><input type="hidden" name="id" value="<?= h($lead['id']) ?>">
+                                <input type="hidden" name="batch" value="<?= h($batch) ?>">
+                                <label>Underlag för uttryckligt samtycke<input name="consent_reference" maxlength="240" required></label>
+                                <button class="secondary" name="action" value="consent">Registrera samtycke</button>
+                            </form>
+                            <?php endif; ?>
+                        </div>
+                    </details>
+                </li>
+            <?php endforeach; ?>
+            </ul>
+        </div>
+        <?php endif; ?>
+    </section>
+
     <section id="jobs" data-section aria-labelledby="jobs-heading">
         <div class="panel">
             <h2 id="jobs-heading">Sökuppdrag</h2>
@@ -540,6 +656,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0;background:#111b
                     <label>Avsändaradress<input type="email" name="from_email" maxlength="254" value="<?= h($settings['from_email'] ?? '') ?>" required></label>
                     <label>Svarsadress<input type="email" name="reply_to_email" maxlength="254" value="<?= h($settings['reply_to_email'] ?? '') ?>" required></label>
                 </div>
+                <label>Postadress för batchutskick<input name="sender_postal_address" maxlength="255" value="<?= h($settings['sender_postal_address'] ?? '') ?>"></label>
                 <label>Systemprompt<textarea name="system_prompt" maxlength="8000" required><?= h($settings['system_prompt'] ?? '') ?></textarea></label>
                 <div><button name="action" value="settings">Spara inställningar</button></div>
             </form>
@@ -617,6 +734,66 @@ document.querySelector('#reload-overview')?.addEventListener('click', event => {
     event.preventDefault();
     window.location.reload();
 });
+
+const selectedBatch = document.querySelector('#selected-batch');
+document.querySelector('#batch-upload')?.addEventListener('submit', event => {
+    if (event.submitter?.value === 'import_and_send'
+        && !window.confirm('Importera filen, analysera företagen och skicka mejl till godkända mottagare i batchen?')) {
+        event.preventDefault();
+    }
+});
+if (selectedBatch) {
+    const buttons = [...selectedBatch.querySelectorAll('[data-batch-action]')].filter(button => !button.disabled);
+    const output = document.querySelector('#batch-log');
+    const status = document.querySelector('#batch-status');
+    document.querySelector('#refresh-batch').addEventListener('click', () => window.location.reload());
+
+    async function runBatch(operation, alreadyConfirmed = false) {
+        const rows = [...selectedBatch.querySelectorAll('[data-lead-id][data-ready="1"]')]
+            .filter(row => operation === 'send' || row.dataset.audited === '0');
+        if (operation === 'send' && rows.length && !alreadyConfirmed
+            && !window.confirm('Starta analys och skicka mejl till godkända mottagare i den här batchen?')) return;
+        document.querySelector('#batch-result').hidden = false;
+        output.textContent = '';
+        if (!rows.length) {
+            status.textContent = 'Inga företag återstår för den här åtgärden.';
+            return;
+        }
+        for (const button of buttons) button.disabled = true;
+        const totals = { analyzed: 0, sent: 0, skipped: 0, failed: 0 };
+        try {
+            for (const [index, row] of rows.entries()) {
+                status.textContent = 'Bearbetar företag ' + (index + 1) + ' av ' + rows.length + ' …';
+                const url = './cron.php?mode=batch&batch=' + encodeURIComponent(selectedBatch.dataset.batch);
+                const response = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'X-CSRF-Token': selectedBatch.dataset.csrf },
+                    body: new URLSearchParams({ lead: row.dataset.leadId, operation }),
+                    cache: 'no-store'
+                });
+                if (response.status === 403) throw new Error('Sessionen har upphört. Logga in och fortsätt batchen.');
+                if (response.status === 409) throw new Error('En annan körning pågår. Fortsätt batchen när den är klar.');
+                const result = await response.json();
+                if (!response.ok || !(result.state in totals)) throw new Error(result.message || 'Batchen pausades.');
+                totals[result.state]++;
+                if (result.state === 'sent') row.dataset.ready = '0';
+                if (result.state === 'analyzed') row.dataset.audited = '1';
+                const company = row.querySelector('summary strong').textContent;
+                output.textContent += company + ' · ' + result.message + '\n';
+                output.scrollTop = output.scrollHeight;
+            }
+            status.textContent = 'Klart. ' + totals.analyzed + ' analyserade, ' + totals.sent + ' skickade, '
+                + totals.skipped + ' överhoppade, ' + totals.failed + ' med fel.';
+        } catch (error) {
+            status.textContent = error.message || 'Batchen pausades. Redan sparat arbete finns kvar.';
+        } finally {
+            for (const button of buttons) button.disabled = false;
+        }
+    }
+
+    for (const button of buttons) button.addEventListener('click', () => runBatch(button.dataset.batchAction));
+    if (selectedBatch.hasAttribute('data-start-sending')) runBatch('send', true);
+}
 </script>
 </body>
 </html>

@@ -5,6 +5,8 @@ $cronRequest = true;
 header('Content-Type: text/plain; charset=utf-8');
 require __DIR__ . '/db.php';
 require __DIR__ . '/discovery.php';
+require __DIR__ . '/batches.php';
+require __DIR__ . '/batch-worker.php';
 
 if ($discoveryOnly) {
     try {
@@ -236,13 +238,13 @@ function sendLead(PDO $pdo, array $settings, bool $followup): void
 {
     $stage = $followup ? '2' : '1';
     $status = $followup ? 'email_1_sent' : 'new';
-    $next = $followup ? 'followup_sent' : 'email_1_sent';
-    $column = $followup ? 'followup_email' : 'generated_email';
     $due = $followup ? 'AND l.last_contacted < NOW() - INTERVAL 4 DAY AND l.generated_email <> \'\'' : 'AND l.last_contacted IS NULL';
     $query = $pdo->prepare("SELECT l.* FROM leads l
         JOIN settings c ON c.setting_key = CONCAT('consent:', l.id) AND c.setting_value <> ''
         LEFT JOIN settings q ON q.setting_key = CONCAT('mail:', ?, ':', l.id)
+        LEFT JOIN settings b ON b.setting_key = CONCAT('batch-lead:', l.id)
         WHERE l.status = ? AND l.email <> '' $due
+        AND b.setting_key IS NULL
         AND (q.setting_key IS NULL OR CAST(SUBSTRING_INDEX(q.setting_value, ':', 1) AS UNSIGNED) > ?)
         ORDER BY l.id");
     $query->execute([$stage, $status, time() - 23 * 3600]);
@@ -260,17 +262,35 @@ function sendLead(PDO $pdo, array $settings, bool $followup): void
     }
 
     $id = (int) $lead['id'];
+    logStep("Skickar mejl $stage för lead #$id.");
+    if (transmitLead($pdo, $settings, $lead, $followup)) {
+        logStep("Mejl $stage accepterades av Resend för lead #$id.");
+    } else {
+        logStep("Lead #$id ändrades under körningen. Utskicket hoppades över.");
+    }
+}
+
+function transmitLead(PDO $pdo, array $settings, array $lead, bool $followup, ?array $draft = null, ?array $delivery = null): bool
+{
+    $stage = $followup ? '2' : '1';
+    $status = $followup ? 'email_1_sent' : 'new';
+    $next = $followup ? 'followup_sent' : 'email_1_sent';
+    $column = $followup ? 'followup_email' : 'generated_email';
+    $id = (int) $lead['id'];
     $outboxKey = "mail:$stage:$id";
     $pending = getSetting($pdo, $outboxKey);
     if ($pending === '') {
-        [$subject, $body] = draftMail($lead, $settings['openai_api_key'], $settings['system_prompt'], $followup);
+        [$subject, $body] = $draft ?? draftMail($lead, $settings['openai_api_key'], $settings['system_prompt'], $followup);
         $payload = [
             'from' => 'KaltoFixIT <' . $settings['from_email'] . '>',
             'to' => [$lead['email']],
             'reply_to' => $settings['reply_to_email'],
             'subject' => $subject,
-            'text' => $body . "\n\nVill du avstå från fler mejl? Svara på detta mejl.",
+            'text' => $body . "\n\n" . ($delivery['footer'] ?? 'Vill du avstå från fler mejl? Svara på detta mejl.'),
         ];
+        if ($delivery !== null) {
+            $payload['headers'] = $delivery['headers'];
+        }
         $pending = time() . ':' . json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
         setSetting($pdo, $outboxKey, $pending);
     }
@@ -279,7 +299,7 @@ function sendLead(PDO $pdo, array $settings, bool $followup): void
 
     $pdo->beginTransaction();
     try {
-        $current = $pdo->prepare('SELECT status, email FROM leads WHERE id = ? FOR UPDATE');
+        $current = $pdo->prepare('SELECT status, email, last_contacted FROM leads WHERE id = ? FOR UPDATE');
         $current->execute([$id]);
         $current = $current->fetch(PDO::FETCH_ASSOC);
         $blockKey = mailSuppressionKey($payload['to'][0]);
@@ -287,12 +307,11 @@ function sendLead(PDO $pdo, array $settings, bool $followup): void
         $blocked = $pdo->prepare('SELECT setting_value FROM settings WHERE setting_key = ? FOR UPDATE');
         $blocked->execute([$blockKey]);
         if (!$current || $current['status'] !== $status || $current['email'] !== $payload['to'][0]
+            || (!$followup && $current['last_contacted'] !== null)
             || getSetting($pdo, "consent:$id") === '' || (string) $blocked->fetchColumn() !== '') {
-            logStep("Lead #$id ändrades under körningen. Utskicket hoppades över.");
-            return;
+            return false;
         }
 
-        logStep("Skickar mejl $stage för lead #$id.");
         apiPost('Resend', 'https://api.resend.com/emails', [
             'Authorization: Bearer ' . $settings['resend_api_key'],
             'Idempotency-Key: kaltofixit-' . hash('sha256', DB_NAME . ':' . $outboxKey . ':' . $pending),
@@ -301,7 +320,7 @@ function sendLead(PDO $pdo, array $settings, bool $followup): void
             ->execute([$payload['subject'] . "\n\n" . $payload['text'], $next, $id]);
         $pdo->prepare('DELETE FROM settings WHERE setting_key = ?')->execute([$outboxKey]);
         $pdo->commit();
-        logStep("Mejl $stage accepterades av Resend för lead #$id.");
+        return true;
     } finally {
         if ($pdo->inTransaction()) {
             $pdo->rollBack();
@@ -309,12 +328,40 @@ function sendLead(PDO $pdo, array $settings, bool $followup): void
     }
 }
 
-$lock = 'kaltofixit:' . substr(hash('sha256', DB_NAME), 0, 40);
+$lock = salesLockName();
 $query = $pdo->prepare('SELECT GET_LOCK(?, 0)');
 $query->execute([$lock]);
 if ((int) $query->fetchColumn() !== 1) {
     http_response_code(409);
     exit('Säljmotorn körs redan.');
+}
+
+if (($_GET['mode'] ?? null) === 'batch') {
+    header('Content-Type: application/json; charset=utf-8');
+    $batch = batchId($_GET['batch'] ?? null);
+    $id = filter_var($_POST['lead'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    $action = $_POST['operation'] ?? null;
+    if ($id === false || !in_array($action, ['analyze', 'send'], true)) {
+        http_response_code(400);
+        exit(json_encode(['state' => 'halt', 'message' => 'Ogiltig batchåtgärd.'], JSON_UNESCAPED_UNICODE));
+    }
+    ignore_user_abort(true);
+    try {
+        $result = runBatchRecord($pdo, $batch, $id, $action === 'send');
+    } catch (InvalidArgumentException $error) {
+        http_response_code(400);
+        $result = ['state' => 'halt', 'message' => $error->getMessage()];
+    } catch (RuntimeException $error) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        $message = get_class($error) === RuntimeException::class ? $error->getMessage() : 'Internt fel vid batchkörningen.';
+        setSetting($pdo, "batch-error:$id", $message);
+        $result = ['state' => 'failed', 'message' => $message];
+    } finally {
+        $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$lock]);
+    }
+    exit(json_encode($result, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
 }
 
 ini_set('zlib.output_compression', '0');
@@ -350,11 +397,8 @@ try {
     if (PLACES_STORAGE_LICENSED) {
         $steps['Google Places'] = static fn() => importPlaces($pdo);
     }
-    $settings = $pdo->query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN
-        ('openai_api_key', 'resend_api_key', 'from_email', 'reply_to_email', 'system_prompt')")->fetchAll(PDO::FETCH_KEY_PAIR);
-    if (SEND_EMAIL && !empty($settings['openai_api_key']) && !empty($settings['resend_api_key'])
-        && filter_var($settings['from_email'] ?? '', FILTER_VALIDATE_EMAIL)
-        && filter_var($settings['reply_to_email'] ?? '', FILTER_VALIDATE_EMAIL)) {
+    $settings = mailSettings($pdo);
+    if (sendingReady($settings)) {
         $steps['Första utskick'] = static fn() => sendLead($pdo, $settings, false);
         $steps['Uppföljning'] = static fn() => sendLead($pdo, $settings, true);
     } else {
